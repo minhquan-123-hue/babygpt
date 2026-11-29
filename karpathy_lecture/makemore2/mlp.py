@@ -10,10 +10,11 @@ EMBEDDING_SIZE = 2
 HIDDEN_SIZE = 100
 BATCH_SIZE = 32
 LEARNING_RATE = 0.1
-TRAINING_STEPS = 9_000
+TRAINING_STEPS = 50_000
+SAMPLES_TO_GENERATE = 10
 SEED = 2_147_483_647
 
-
+# datas 
 def build_dataset(
     words: list[str], stoi: dict[str, int]
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -30,7 +31,7 @@ def build_dataset(
 
     return torch.tensor(inputs, dtype=torch.long), torch.tensor(targets, dtype=torch.long)
 
-
+# datas 
 def split_words(
     words: list[str], generator: torch.Generator
 ) -> tuple[list[str], list[str], list[str]]:
@@ -47,18 +48,52 @@ def split_words(
     )
 
 
+@torch.no_grad()
+def generate_name(
+    parameters: list[torch.Tensor],
+    itos: dict[int, str],
+    generator: torch.Generator,
+) -> str:
+    embedding, w1, b1, w2, b2 = parameters
+    context = [0] * BLOCK_SIZE
+    characters = []
+
+    while True:
+        inputs = torch.tensor([context], dtype=torch.long)
+        embedded = embedding[inputs]
+        hidden = torch.tanh(
+            embedded.reshape(1, BLOCK_SIZE * EMBEDDING_SIZE) @ w1 + b1
+        )
+        logits = hidden @ w2 + b2
+        probabilities = F.softmax(logits, dim=1).squeeze(0)
+        index = torch.multinomial(
+            probabilities, num_samples=1, generator=generator
+        ).item()
+
+        if index == 0:
+            return "".join(characters)
+
+        characters.append(itos[index])
+        context = context[1:] + [index]
+
+
 def main() -> None:
     words = NAMES_PATH.read_text(encoding="utf-8").splitlines()
     characters = sorted(set("".join(words)))
+    # build mapping int <-> char
     stoi = {character: index + 1 for index, character in enumerate(characters)}
     stoi["."] = 0
+    itos = {index: character for character, index in stoi.items()}
 
+    # split datas into 3 parts
+    # build examples and labels
     generator = torch.Generator().manual_seed(SEED)
     training_words, validation_words, test_words = split_words(words, generator)
     training_inputs, training_targets = build_dataset(training_words, stoi)
     validation_inputs, validation_targets = build_dataset(validation_words, stoi)
     test_inputs, test_targets = build_dataset(test_words, stoi)
 
+    # choosing hyperparams
     embedding = torch.randn((len(stoi), EMBEDDING_SIZE), generator=generator)
     w1 = torch.randn((BLOCK_SIZE * EMBEDDING_SIZE, HIDDEN_SIZE), generator=generator)
     b1 = torch.randn(HIDDEN_SIZE, generator=generator)
@@ -66,19 +101,25 @@ def main() -> None:
     b2 = torch.randn(len(stoi), generator=generator)
     parameters = [embedding, w1, b1, w2, b2]
 
+    # total params 
     print(sum(parameter.numel() for parameter in parameters))
     for parameter in parameters:
         parameter.requires_grad = True
 
+    # số lượng examples chia theo lô 
     batch_size = min(BATCH_SIZE, training_inputs.shape[0])
 
+    # học khoảng 9000 lần
     for _ in range(TRAINING_STEPS):
         batch_indices = torch.randperm(
             training_inputs.shape[0], generator=generator
         )[:batch_size]
+        # chia examples và labels ra thành 2 phần
         batch_inputs = training_inputs[batch_indices]
         batch_targets = training_targets[batch_indices]
 
+        # biến dữ liệu của từng int
+        # thành vector contain features representation
         embedded = embedding[batch_inputs]
         hidden = torch.tanh(
             embedded.reshape(batch_inputs.shape[0], BLOCK_SIZE * EMBEDDING_SIZE) @ w1 + b1
@@ -139,6 +180,13 @@ def main() -> None:
         f"{validation_loss.item():.4f}"
     )
     print(f"Test loss ({test_inputs.shape[0]} examples): {test_loss.item():.4f}")
+    
+    
+    print("Generated names:")
+    sample_generator = torch.Generator().manual_seed(SEED)
+    for _ in range(SAMPLES_TO_GENERATE):
+        # đưa sampler : model , bảng mapping , cỗ máy ngẫu nhiên
+        print(generate_name(parameters, itos, sample_generator))
 
 
 if __name__ == "__main__":
