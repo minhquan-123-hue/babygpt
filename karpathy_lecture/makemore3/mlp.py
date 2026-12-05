@@ -3,6 +3,8 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
+from movstdevi import calculate_batch_norm_statistics
+
 
 NAMES_PATH = Path(__file__).parent.parent / "makemore" / "names.txt"
 BLOCK_SIZE = 3
@@ -54,19 +56,24 @@ def split_words(
 @torch.no_grad()
 def generate_name(
     parameters: list[torch.Tensor],
+    bnmean_running: torch.Tensor,
+    bnstd_running: torch.Tensor,
     itos: dict[int, str],
     generator: torch.Generator,
 ) -> str:
-    embedding, w1, b1, w2, b2 = parameters
+    embedding, w1, b1, w2, b2, bngain, bnbias = parameters
     context = [0] * BLOCK_SIZE
     characters = []
 
     while True:
         inputs = torch.tensor([context], dtype=torch.long)
         embedded = embedding[inputs]
-        hidden = torch.tanh(
-            embedded.reshape(1, BLOCK_SIZE * EMBEDDING_SIZE) @ w1 + b1
+        hpreact = embedded.reshape(1, BLOCK_SIZE * EMBEDDING_SIZE) @ w1 + b1
+        hpreact = (
+            bngain * (hpreact - bnmean_running) / (bnstd_running + 1e-5)
+            + bnbias
         )
+        hidden = torch.tanh(hpreact)
         logits = hidden @ w2 + b2
         probabilities = F.softmax(logits, dim=1).squeeze(0)
         index = torch.multinomial(
@@ -78,6 +85,23 @@ def generate_name(
 
         characters.append(itos[index])
         context = context[1:] + [index]
+
+
+@torch.no_grad()
+def evaluate_loss(
+    inputs: torch.Tensor,
+    targets: torch.Tensor,
+    parameters: list[torch.Tensor],
+    bnmean_running: torch.Tensor,
+    bnstd_running: torch.Tensor,
+) -> torch.Tensor:
+    embedding, w1, b1, w2, b2, bngain, bnbias = parameters
+    embedded = embedding[inputs]
+    hpreact = embedded.reshape(inputs.shape[0], BLOCK_SIZE * EMBEDDING_SIZE) @ w1 + b1
+    hpreact = bngain * (hpreact - bnmean_running) / (bnstd_running + 1e-5) + bnbias
+    hidden = torch.tanh(hpreact)
+    logits = hidden @ w2 + b2
+    return F.cross_entropy(logits, targets)
 
 
 def main() -> None:
@@ -102,7 +126,9 @@ def main() -> None:
     b1 = torch.randn(HIDDEN_SIZE, generator=generator) * 0.01
     w2 = torch.randn((HIDDEN_SIZE, len(stoi)), generator=generator) * 0.01
     b2 = torch.randn(len(stoi), generator=generator) * 0.0
-    parameters = [embedding, w1, b1, w2, b2]
+    bngain = torch.ones((1, HIDDEN_SIZE))
+    bnbias = torch.zeros((1, HIDDEN_SIZE))
+    parameters = [embedding, w1, b1, w2, b2, bngain, bnbias]
 
     # total params 
     print(sum(parameter.numel() for parameter in parameters))
@@ -112,7 +138,7 @@ def main() -> None:
     # số lượng examples chia theo lô 
     batch_size = min(BATCH_SIZE, training_inputs.shape[0])
 
-    # học khoảng 9000 lần
+    # học khoảng 50000 lần
     for _ in range(TRAINING_STEPS):
         batch_indices = torch.randperm(
             training_inputs.shape[0], generator=generator
@@ -125,12 +151,15 @@ def main() -> None:
         # thành vector contain features representation
         embedded = embedding[batch_inputs]
         
-        hpreact = embedded.reshape(batch_inputs.shape[0], BLOCK_SIZE * EMBEDDING_SIZE) @ w1 + b1
-        
+        hpreact = embedded.reshape(
+            batch_inputs.shape[0], BLOCK_SIZE * EMBEDDING_SIZE
+        ) @ w1 + b1
+        batch_mean = hpreact.mean(0, keepdim=True)
+        batch_std = hpreact.std(0, keepdim=True, unbiased=False)
+        hpreact = bngain * (hpreact - batch_mean) / (batch_std + 1e-5) + bnbias
+
         hidden = torch.tanh(hpreact)
-        
         logits = hidden @ w2 + b2
-        
         loss = F.cross_entropy(logits, batch_targets)
 
         for parameter in parameters:
@@ -141,45 +170,33 @@ def main() -> None:
             for parameter in parameters:
                 parameter -= LEARNING_RATE * parameter.grad
 
-    with torch.no_grad():
-        batch_embedded = embedding[batch_inputs]
-        batch_hidden = torch.tanh(
-            batch_embedded.reshape(
-                batch_inputs.shape[0], BLOCK_SIZE * EMBEDDING_SIZE
-            )
-            @ w1
-            + b1
-        )
-        batch_logits = batch_hidden @ w2 + b2
-        last_batch_loss = F.cross_entropy(batch_logits, batch_targets)
-
-        validation_embedded = embedding[validation_inputs]
-        validation_hidden = torch.tanh(
-            validation_embedded.reshape(
-                validation_inputs.shape[0], BLOCK_SIZE * EMBEDDING_SIZE
-            )
-            @ w1
-            + b1
-        )
-        validation_logits = validation_hidden @ w2 + b2
-        validation_loss = F.cross_entropy(validation_logits, validation_targets)
-
-        test_embedded = embedding[test_inputs]
-        test_hidden = torch.tanh(
-            test_embedded.reshape(test_inputs.shape[0], BLOCK_SIZE * EMBEDDING_SIZE)
-            @ w1
-            + b1
-        )
-        test_logits = test_hidden @ w2 + b2
-        test_loss = F.cross_entropy(test_logits, test_targets)
+    # tính mean và std của toàn bộ training set
+    # sau khi đã học xong
+    # có thể dùng trong quá trình so sánh loss hoặc sinh ra tên mới
+    bnmean_running, bnstd_running = calculate_batch_norm_statistics(
+        embedding, training_inputs, w1, b1
+    )
+    training_loss = evaluate_loss(
+        training_inputs, training_targets, parameters, bnmean_running, bnstd_running
+    )
+    validation_loss = evaluate_loss(
+        validation_inputs,
+        validation_targets,
+        parameters,
+        bnmean_running,
+        bnstd_running,
+    )
+    test_loss = evaluate_loss(
+        test_inputs, test_targets, parameters, bnmean_running, bnstd_running
+    )
 
     print(
         f"Dataset split: {len(training_words)} training words, "
         f"{len(validation_words)} validation words, {len(test_words)} test words"
     )
     print(
-        f"Last training batch loss ({batch_size} examples): "
-        f"{last_batch_loss.item():.4f}"
+        f"Training loss ({training_inputs.shape[0]} examples): "
+        f"{training_loss.item():.4f}"
     )
     print(
         f"Validation loss ({validation_inputs.shape[0]} examples): "
@@ -192,7 +209,15 @@ def main() -> None:
     sample_generator = torch.Generator().manual_seed(SEED)
     for _ in range(SAMPLES_TO_GENERATE):
         # đưa sampler : model , bảng mapping , cỗ máy ngẫu nhiên
-        print(generate_name(parameters, itos, sample_generator))
+        print(
+            generate_name(
+                parameters,
+                bnmean_running,
+                bnstd_running,
+                itos,
+                sample_generator,
+            )
+        )
 
 
 if __name__ == "__main__":
