@@ -3,15 +3,14 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
-from movstdevi import calculate_batch_norm_statistics
-
-
 NAMES_PATH = Path(__file__).parent.parent / "makemore" / "names.txt"
 BLOCK_SIZE = 3
 EMBEDDING_SIZE = 10
 HIDDEN_SIZE = 200
 BATCH_SIZE = 32
 LEARNING_RATE = 0.1
+BN_MOMENTUM = 0.1
+BN_EPSILON = 1e-5
 TRAINING_STEPS = 50_000
 SAMPLES_TO_GENERATE = 10
 SEED = 2_147_483_647
@@ -57,7 +56,7 @@ def split_words(
 def generate_name(
     parameters: list[torch.Tensor],
     bnmean_running: torch.Tensor,
-    bnstd_running: torch.Tensor,
+    bnvar_running: torch.Tensor,
     itos: dict[int, str],
     generator: torch.Generator,
 ) -> str:
@@ -70,7 +69,9 @@ def generate_name(
         embedded = embedding[inputs]
         hpreact = embedded.reshape(1, BLOCK_SIZE * EMBEDDING_SIZE) @ w1 + b1
         hpreact = (
-            bngain * (hpreact - bnmean_running) / (bnstd_running + 1e-5)
+            bngain
+            * (hpreact - bnmean_running)
+            / (bnvar_running + BN_EPSILON).sqrt()
             + bnbias
         )
         hidden = torch.tanh(hpreact)
@@ -93,12 +94,17 @@ def evaluate_loss(
     targets: torch.Tensor,
     parameters: list[torch.Tensor],
     bnmean_running: torch.Tensor,
-    bnstd_running: torch.Tensor,
+    bnvar_running: torch.Tensor,
 ) -> torch.Tensor:
     embedding, w1, b1, w2, b2, bngain, bnbias = parameters
     embedded = embedding[inputs]
     hpreact = embedded.reshape(inputs.shape[0], BLOCK_SIZE * EMBEDDING_SIZE) @ w1 + b1
-    hpreact = bngain * (hpreact - bnmean_running) / (bnstd_running + 1e-5) + bnbias
+    hpreact = (
+        bngain
+        * (hpreact - bnmean_running)
+        / (bnvar_running + BN_EPSILON).sqrt()
+        + bnbias
+    )
     hidden = torch.tanh(hpreact)
     logits = hidden @ w2 + b2
     return F.cross_entropy(logits, targets)
@@ -135,6 +141,9 @@ def main() -> None:
     for parameter in parameters:
         parameter.requires_grad = True
 
+    bnmean_running = torch.zeros((1, HIDDEN_SIZE))
+    bnvar_running = torch.ones((1, HIDDEN_SIZE))
+
     # số lượng examples chia theo lô 
     batch_size = min(BATCH_SIZE, training_inputs.shape[0])
 
@@ -147,47 +156,64 @@ def main() -> None:
         batch_inputs = training_inputs[batch_indices]
         batch_targets = training_targets[batch_indices]
 
+        # forward pass
         # biến dữ liệu của từng int
         # thành vector contain features representation
         embedded = embedding[batch_inputs]
-        
+
+        # linear layer
         hpreact = embedded.reshape(
             batch_inputs.shape[0], BLOCK_SIZE * EMBEDDING_SIZE
         ) @ w1 + b1
-        batch_mean = hpreact.mean(0, keepdim=True)
-        batch_std = hpreact.std(0, keepdim=True, unbiased=False)
-        hpreact = bngain * (hpreact - batch_mean) / (batch_std + 1e-5) + bnbias
 
+        # batch normalization layer
+        batch_mean = hpreact.mean(0, keepdim=True)
+        batch_var = hpreact.var(0, keepdim=True, unbiased=False)
+        hpreact = (
+            bngain * (hpreact - batch_mean) / (batch_var + BN_EPSILON).sqrt()
+            + bnbias
+        )
+
+        # tham số running mean và running variance được cập nhật bằng cách sử dụng momentum
+        # nhưng không cần lan truyền ngược
+        with torch.no_grad():
+            bnmean_running.mul_(1 - BN_MOMENTUM).add_(BN_MOMENTUM * batch_mean)
+            batch_var_unbiased = batch_var * batch_inputs.shape[0] / (
+                batch_inputs.shape[0] - 1
+            )
+            bnvar_running.mul_(1 - BN_MOMENTUM).add_(
+                BN_MOMENTUM * batch_var_unbiased
+            )
+
+        # nonlinearity layer
         hidden = torch.tanh(hpreact)
         logits = hidden @ w2 + b2
         loss = F.cross_entropy(logits, batch_targets)
 
+        # lan truyền ngược để tính gradient
         for parameter in parameters:
             parameter.grad = None
         loss.backward()
 
+        # cập nhật các tham số bằng cách sử dụng gradient descent
         with torch.no_grad():
             for parameter in parameters:
                 parameter -= LEARNING_RATE * parameter.grad
 
-    # tính mean và std của toàn bộ training set
-    # sau khi đã học xong
-    # có thể dùng trong quá trình so sánh loss hoặc sinh ra tên mới
-    bnmean_running, bnstd_running = calculate_batch_norm_statistics(
-        embedding, training_inputs, w1, b1
-    )
+    # Dùng running statistics đã tích lũy trong training cho evaluation/inference.
     training_loss = evaluate_loss(
-        training_inputs, training_targets, parameters, bnmean_running, bnstd_running
+        training_inputs, training_targets, parameters, bnmean_running, bnvar_running
     )
+    
     validation_loss = evaluate_loss(
         validation_inputs,
         validation_targets,
         parameters,
         bnmean_running,
-        bnstd_running,
+        bnvar_running,
     )
     test_loss = evaluate_loss(
-        test_inputs, test_targets, parameters, bnmean_running, bnstd_running
+        test_inputs, test_targets, parameters, bnmean_running, bnvar_running
     )
 
     print(
@@ -203,8 +229,8 @@ def main() -> None:
         f"{validation_loss.item():.4f}"
     )
     print(f"Test loss ({test_inputs.shape[0]} examples): {test_loss.item():.4f}")
-    
-    
+
+
     print("Generated names:")
     sample_generator = torch.Generator().manual_seed(SEED)
     for _ in range(SAMPLES_TO_GENERATE):
@@ -213,7 +239,7 @@ def main() -> None:
             generate_name(
                 parameters,
                 bnmean_running,
-                bnstd_running,
+                bnvar_running,
                 itos,
                 sample_generator,
             )
