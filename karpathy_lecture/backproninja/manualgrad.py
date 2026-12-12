@@ -117,6 +117,7 @@ counts_sum = counts.sum(1, keepdims=True)
 counts_sum_inv = counts_sum**-1 # if I use (1.0 / counts_sum) instead then I can't get backprop to be bit exact...
 probs = counts * counts_sum_inv
 logprobs = probs.log()
+# dlogprobs = ???
 loss = -logprobs[range(n), Yb].mean()
 
 operation_rows = [
