@@ -2,3 +2,6 @@
 numpy
 matplotlib
 torch==2.15.0+cpu
+
+# .venv/bin/python karpathy_lecture/backproninja/manualgrad.py
+# run this command to use torch
