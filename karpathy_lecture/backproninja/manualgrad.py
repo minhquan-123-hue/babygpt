@@ -95,7 +95,7 @@ norm_logits = logits - logit_maxes
 counts = norm_logits.exp()
 counts_sum = counts.sum(1, keepdims=True)
 counts_sum_inv = counts_sum**-1
-probs = counts * counts_sum_inv
+probs = counts * counts_sum_inv #here
 logprobs = probs.log()
 loss = -logprobs[range(n), Yb].mean()
 
@@ -122,5 +122,9 @@ dlogprobs = torch.zeros_like(logprobs)
 # những probabilities đóng góp vào loss(đúng số) sẽ có gradient = -1/n
 dlogprobs[range(n), Yb] = -1/n
 
-# dprobs = ???
+# toàn bộ phần dprobs đều có đạo hàm local
+# nhưng khi nhân với dlogprobs thì nó chỉ có những phần tử đóng góp vào loss mới có gradient khác 0
+dprobs = (1/probs) * dlogprobs
+
 cmp('dlogprobs', dlogprobs, logprobs)
+cmp('dprobs', dprobs, probs)

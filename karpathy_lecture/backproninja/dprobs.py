@@ -12,15 +12,16 @@ lên logprob và đến loss
 
 n = 2 # number of element in logprobs that contribute to loss
 
-a = 1
-b = 2
+proba = 1.2
+probb = 2.2
 
-logproba = a.log()
-logprobb = b.log()
+logproba = proba.log()
+logprobb = probb.log()
 
-dlogproba = -1/n * 1.0
-dlogprobb = -1/n * 1.0
+dlogproba = -1/n * 1.0 # this influences the loss
+dlogprobb = 0.0 * 1.0 # this does not influence the loss, so gradient = 0
 
 # we have log(x) have derivative = 1/x 
-dproba = dlogproba * 1/a
-dprobb = dlogprobb * 1/b
+dproba = dlogproba * 1/proba
+dprobb = dlogprobb * 1/probb
+print(f'dproba: {dproba}, dprobb: {dprobb}') # dproba = -1/(n*proba), dprobb = 0.0
