@@ -8,11 +8,15 @@ mà vẫn giữ được đúng ý nghĩa
 # operator = -(log(probability of correct label))/n
 # gradient của cả a,b,c sẽ là: -1/n
 
+# đây là các logprob
 a = 1
 b = 2
 c = 3
 
-k = -1/3
+# tổng số phần tử 
+n = 3
+
+k = -1/n
 
 ak = a*k
 bk = b*k

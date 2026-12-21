@@ -90,12 +90,12 @@ hpreact = bngain * bnraw + bnbias
 h = torch.tanh(hpreact) # hidden layer
 # Linear layer 2
 logits = h @ W2 + b2 # output layer
-logit_maxes = logits.max(1, keepdim=True).values
+logit_maxes = logits.max(1, keepdim=True).values # đang ở đây rồi
 norm_logits = logits - logit_maxes
 counts = norm_logits.exp()
 counts_sum = counts.sum(1, keepdims=True)
 counts_sum_inv = counts_sum**-1
-probs = counts * counts_sum_inv #here
+probs = counts * counts_sum_inv 
 logprobs = probs.log()
 loss = -logprobs[range(n), Yb].mean()
 
@@ -126,5 +126,43 @@ dlogprobs[range(n), Yb] = -1/n
 # nhưng khi nhân với dlogprobs thì nó chỉ có những phần tử đóng góp vào loss mới có gradient khác 0
 dprobs = (1/probs) * dlogprobs
 
+# hiện tại thì ở local tất cả counts và counts_sum_inv
+# đều có độ ảnh hưởng tới probs, nhưng mà khi thực hiện tính phép nhân
+# quy tắc chuỗi, ta thấy ở trong dcounts = csi * dprobs sẽ có count không
+# có độ ảnh hưởng tới loss những count của uncorrect label, và với dcounts_sum_inv += each col of each row * dprobs có cộng dồn độ ảnh hưởng
+# cho từng count_sum_inv của từng row 32x1 nhưng vì một số count nhân với 0.0
+# những probs không ảnh hưởng tới loss , suy ra chỉ có duy nhất counts cho correct label thì mới có grad > 0 
+# và count_sum_inv sẽ có độ ảnh hưởng tới loss cuối từ counts của correct label đó
+dcounts_sum_inv = (counts * dprobs).sum(1, keepdim=True)
+dcounts = counts_sum_inv * dprobs
+
+# kích thước bằng nhau 32x1
+dcounts_sum = -(counts_sum**-2) * dcounts_sum_inv
+
+#tiếp tục đi ngược từ thằng dcounts_sum về thằng dcounts
+#từng thằng count có độ ảnh hưởng lên counts_sum là 1.0
+#độ ảnh hưởng của nó lên loss của cuối cùng sẽ là 1.0 của
+#từng thằng count * dcounts_sum
+#và vì thằng count 32x27 ảnh hưởng cả lên probs và counts_sum
+#lên phải cộng dồn độ ảnh hưởng nó vì đều ảnh hưởng lên loss cuối cùng
+dcounts += torch.ones_like(counts) * dcounts_sum
+
+#kích thước sẽ là 32x27 và kích thước của counts 32x27
+#và dcounts cũng có những thằng có grad bằng 0.0
+#vậy nên dnorm_logits cũng sẽ có thằng có đạo hàm bằng 0
+dnorm_logits = counts * dcounts
+
+# cộng dồn độ ảnh hưởng cho logits_max nhưng thật
+# ra có những dnorm_logits là 0.0 (những node không ảnh hưởng tới loss)
+# nên vẫn chỉ có 1 giá trị trong row đó có grad lớn hơn không
+dlogits = 1.0 * dnorm_logits.clone()
+dlogit_maxes = -1.0 * dnorm_logits.sum(1, keepdim=True)
+
+dlogits += F.one_hot(logits.max(1).indices, num_classes=logits.shape[1]) * dlogit_maxes
+
 cmp('dlogprobs', dlogprobs, logprobs)
 cmp('dprobs', dprobs, probs)
+cmp('dcounts_sum_inv',dcounts_sum_inv,counts_sum_inv)
+cmp('dcounts_sum',dcounts_sum,counts_sum)
+cmp('dcounts',dcounts,counts)
+cmp('dnorm_logits',dnorm_logits,norm_logits)

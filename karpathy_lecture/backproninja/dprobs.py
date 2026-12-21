@@ -1,5 +1,5 @@
 """
-tính đạo hàm của probabilities ảnh hưởng
+tính đạo hàm của probs ảnh hưởng
 lên logprob và đến loss 
 """
 
