@@ -87,9 +87,9 @@ bnvar_inv = (bnvar + 1e-5)**-0.5
 bnraw = bndiff * bnvar_inv
 hpreact = bngain * bnraw + bnbias
 # Non-linearity
-h = torch.tanh(hpreact) # hidden layer
+hact = torch.tanh(hpreact) # hidden layer
 # Linear layer 2
-logits = h @ W2 + b2 # output layer
+logits = hact @ W2 + b2 # output layer
 logit_maxes = logits.max(1, keepdim=True).values # đang ở đây rồi
 norm_logits = logits - logit_maxes
 counts = norm_logits.exp()
@@ -104,7 +104,7 @@ loss = -logprobs[range(n), Yb].mean()
 for p in parameters:
   p.grad = None
 for t in [logprobs, probs, counts, counts_sum, counts_sum_inv, # afaik there is no cleaner way
-          norm_logits, logit_maxes, logits, h, hpreact, bnraw,
+          norm_logits, logit_maxes, logits, hact, hpreact, bnraw,
          bnvar_inv, bnvar, bndiff2, bndiff, hprebn, bnmeani,
          embcat, emb]:
   t.retain_grad()
@@ -148,7 +148,7 @@ dcounts_sum = -(counts_sum**-2) * dcounts_sum_inv
 dcounts += torch.ones_like(counts) * dcounts_sum
 
 #kích thước sẽ là 32x27 và kích thước của counts 32x27
-#và dcounts cũng có những thằng có grad bằng 0.0
+#và dcounts cũng có những thằng có grad bằng 0.0 => sai
 #vậy nên dnorm_logits cũng sẽ có thằng có đạo hàm bằng 0
 dnorm_logits = counts * dcounts
 
@@ -158,7 +158,38 @@ dnorm_logits = counts * dcounts
 dlogits = 1.0 * dnorm_logits.clone()
 dlogit_maxes = -1.0 * dnorm_logits.sum(1, keepdim=True)
 
+# chuyển thêm độ ảnh hưởng về logits max
 dlogits += F.one_hot(logits.max(1).indices, num_classes=logits.shape[1]) * dlogit_maxes
+
+dhact = dlogits @ W2.T
+dW2 = hact.T @ dlogits
+db2 = dlogits.sum(0)
+
+dhpreact = (1.0 - hact**2) * dhact
+dbngain = (bnraw * dhpreact).sum(0, keepdim=True)
+dbnbias = dhpreact.sum(0, keepdim=True)
+dbnraw = bngain * dhpreact
+
+dbnvar_inv = (bndiff * dbnraw).sum(0, keepdim=True)
+dbndiff = bnvar_inv * dbnraw
+dbnvar = (-0.5 * (bnvar + 1e-5)**-1.5) * dbnvar_inv
+dbndiff2 = (1.0/(n-1)) * torch.ones_like(bndiff2) * dbnvar
+dbndiff += (2 * bndiff) * dbndiff2
+
+dhprebn = dbndiff.clone()
+dbnmeani = (-dbndiff).sum(0, keepdim=True)
+dhprebn += 1.0/n * torch.ones_like(hprebn) * dbnmeani
+
+dembcat = dhprebn @ W1.T
+dW1 = embcat.T @ dhprebn
+db1 = dhprebn.sum(0)
+demb = dembcat.view(emb.shape)
+
+dC = torch.zeros_like(C)
+for k in range(Xb.shape[0]):
+  for j in range(Xb.shape[1]):
+    ix = Xb[k, j]
+    dC[ix] += demb[k, j]
 
 cmp('dlogprobs', dlogprobs, logprobs)
 cmp('dprobs', dprobs, probs)
@@ -166,3 +197,22 @@ cmp('dcounts_sum_inv',dcounts_sum_inv,counts_sum_inv)
 cmp('dcounts_sum',dcounts_sum,counts_sum)
 cmp('dcounts',dcounts,counts)
 cmp('dnorm_logits',dnorm_logits,norm_logits)
+cmp('dlogits', dlogits, logits)
+cmp('dhact', dhact, hact)
+cmp('dhpreact', dhpreact, hpreact)
+cmp('dbngain', dbngain, bngain)
+cmp('dbnbias', dbnbias, bnbias)
+cmp('dbnraw', dbnraw, bnraw)
+cmp('dbnvar_inv', dbnvar_inv, bnvar_inv)
+cmp('dbndiff', dbndiff, bndiff)
+cmp('dbnvar', dbnvar, bnvar)
+cmp('dbndiff2', dbndiff2, bndiff2)
+cmp('dhprebn', dhprebn, hprebn)
+cmp('dbnmeani', dbnmeani, bnmeani)
+cmp('dembcat', dembcat, embcat)
+cmp('demb', demb, emb)
+cmp('dC', dC, C)
+cmp('dW1', dW1, W1)
+cmp('db1', db1, b1)
+cmp('dW2', dW2, W2)
+cmp('db2', db2, b2)
